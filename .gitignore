@@ -1,0 +1,29 @@
+# Secrets & Environment
+.env
+.env.*
+!.env.example
+*secret*.json
+*token*.json
+client_secrets.json
+youtube_token.json
+secrets/
+tokens/
+
+# Generated Media & Outputs
+outputs/
+temp/
+*.mp4
+*.mov
+*.mkv
+*.wav
+*.mp3
+*.jpg
+*.png
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
