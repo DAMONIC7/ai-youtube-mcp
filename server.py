@@ -50,6 +50,163 @@ def _secrets_dir() -> Path:
 
 
 @mcp.tool()
+def get_setup_status() -> dict[str, Any]:
+    """
+    Check the local environment and onboarding status (Python, ffmpeg, yt-dlp,
+    .env, YouTube OAuth client_secrets.json, and YouTube login token).
+    Use this first when guiding a user through setup.
+    """
+    import shutil
+
+    secrets_dir = _secrets_dir()
+    client_secrets_exists = (secrets_dir / "client_secrets.json").exists()
+    default_token_exists = (secrets_dir / "youtube_token.json").exists()
+    voice_ref = os.getenv("VOICE_REF_AUDIO", "").strip()
+
+    checks = {
+        "python_executable": sys.executable,
+        "mode": "external_studio" if USE_EXTERNAL_STUDIO else "standalone",
+        "ffmpeg_installed": bool(shutil.which("ffmpeg")),
+        "yt_dlp_installed": bool(shutil.which("yt-dlp")),
+        "env_file_exists": (PROJECT_ROOT / ".env").exists(),
+        "secrets_dir": str(secrets_dir),
+        "client_secrets_exists": client_secrets_exists,
+        "youtube_token_exists": default_token_exists,
+        "voice_clone_ref_configured": bool(voice_ref and Path(voice_ref).exists()),
+    }
+
+    next_steps: list[str] = []
+    if not checks["ffmpeg_installed"]:
+        next_steps.append("Install ffmpeg and add it to PATH (required for Shorts rendering).")
+    if not checks["env_file_exists"]:
+        next_steps.append("Copy .env.example to .env.")
+    if not client_secrets_exists:
+        next_steps.append(
+            f"Download Google Cloud OAuth Desktop App JSON and save it as '{secrets_dir / 'client_secrets.json'}'."
+        )
+    elif not default_token_exists:
+        next_steps.append("Run connect_youtube_channel() to sign in with Google and authorize your YouTube channel.")
+
+    return {
+        "ready_for_video_production": checks["ffmpeg_installed"] and checks["yt_dlp_installed"],
+        "ready_for_youtube_upload": client_secrets_exists,
+        "checks": checks,
+        "next_steps": next_steps,
+    }
+
+
+@mcp.tool()
+def connect_youtube_channel(channel_id: str | None = None) -> dict[str, Any]:
+    """
+    Trigger Google OAuth2 login in the browser to connect a YouTube channel
+    and save its local token. Requires client_secrets.json in secrets_dir.
+    """
+    target_channel = channel_id or os.getenv("DEFAULT_CHANNEL_ID") or None
+    from engine.uploader import get_authenticated_service
+
+    youtube = get_authenticated_service(secrets_dir=_secrets_dir(), channel_id=target_channel)
+    resp = youtube.channels().list(part="snippet,statistics", mine=True).execute()
+    items = resp.get("items") or []
+    if not items:
+        return {"status": "connected", "channel": None}
+
+    ch = items[0]
+    return {
+        "status": "connected",
+        "channel_id": ch["id"],
+        "channel_title": ch["snippet"]["title"],
+        "subscriber_count": ch["statistics"].get("subscriberCount"),
+    }
+
+
+@mcp.tool()
+def export_premiere_xml(
+    video_clips: list[str],
+    audio_path: str,
+    title: str = "AI_Short_Sequence",
+    output_filename: str = "premiere_timeline.xml",
+) -> dict[str, str]:
+    """
+    Generate a Premiere Pro-compatible FCP7 XML timeline containing the given
+    video clips and voiceover audio track so the user can open and fine-tune
+    the edit directly inside Adobe Premiere Pro.
+    """
+    import html
+
+    safe_name = "".join(c for c in output_filename if c.isalnum() or c in ("-", "_", ".")) or "premiere_timeline.xml"
+    if not safe_name.endswith(".xml"):
+        safe_name += ".xml"
+    out_xml = OUTPUTS_DIR / safe_name
+
+    fps = 30
+    clip_dur_frames = 150  # 5s per clip placeholder
+    clip_items = []
+    cur_start = 0
+    for idx, clip in enumerate(video_clips, 1):
+        p_uri = Path(clip).resolve().as_uri()
+        clip_name = html.escape(Path(clip).name)
+        cur_end = cur_start + clip_dur_frames
+        clip_items.append(
+            f"""        <clipitem id="clipitem-{idx}">
+          <name>{clip_name}</name>
+          <duration>{clip_dur_frames}</duration>
+          <rate><timebase>{fps}</timebase><ntsc>FALSE</ntsc></rate>
+          <start>{cur_start}</start>
+          <end>{cur_end}</end>
+          <in>0</in>
+          <out>{clip_dur_frames}</out>
+          <file id="file-v-{idx}">
+            <name>{clip_name}</name>
+            <pathurl>{html.escape(p_uri)}</pathurl>
+          </file>
+        </clipitem>"""
+        )
+        cur_start = cur_end
+
+    total_frames = max(cur_start, clip_dur_frames)
+    audio_uri = Path(audio_path).resolve().as_uri()
+    audio_name = html.escape(Path(audio_path).name)
+
+    xml_content = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE xmeml>
+<xmeml version="4">
+  <sequence>
+    <name>{html.escape(title)}</name>
+    <duration>{total_frames}</duration>
+    <rate><timebase>{fps}</timebase><ntsc>FALSE</ntsc></rate>
+    <media>
+      <video>
+        <format><samplecharacteristics><width>1080</width><height>1920</height></samplecharacteristics></format>
+        <track>
+{chr(10).join(clip_items)}
+        </track>
+      </video>
+      <audio>
+        <track>
+          <clipitem id="clipitem-audio-1">
+            <name>{audio_name}</name>
+            <duration>{total_frames}</duration>
+            <rate><timebase>{fps}</timebase><ntsc>FALSE</ntsc></rate>
+            <start>0</start>
+            <end>{total_frames}</end>
+            <in>0</in>
+            <out>{total_frames}</out>
+            <file id="file-a-1">
+              <name>{audio_name}</name>
+              <pathurl>{html.escape(audio_uri)}</pathurl>
+            </file>
+          </clipitem>
+        </track>
+      </audio>
+    </media>
+  </sequence>
+</xmeml>
+"""
+    out_xml.write_text(xml_content, encoding="utf-8")
+    return {"status": "ok", "xml_path": str(out_xml)}
+
+
+@mcp.tool()
 def analyze_channel_dna(channel_id: str | None = None) -> dict[str, Any]:
     """
     Analyze historical YouTube channel performance, optimal video duration,
