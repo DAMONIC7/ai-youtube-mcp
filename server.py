@@ -2,18 +2,17 @@
 """
 AI YouTube Studio MCP Server
 ----------------------------
-Exposes script generation, viral analytics, TTS / local voice cloning,
-B-roll harvesting, Shorts rendering, and YouTube upload/scheduling
-as Model Context Protocol (MCP) tools.
+Standalone Model Context Protocol (MCP) server for AI script generation,
+viral scoring, neural TTS / local voice cloning, B-roll harvesting,
+vertical Shorts rendering, and YouTube upload/scheduling.
 
-All sensitive paths, tokens, and API credentials are loaded strictly
-from environment variables (.env) and are never hardcoded.
+Works out-of-the-box with built-in engine modules, or optionally delegates
+to an external STUDIO_BASE_DIR engine if configured in .env.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import sys
 from pathlib import Path
@@ -22,7 +21,6 @@ from typing import Any
 from dotenv import load_dotenv
 from mcp.server.mcpserver import MCPServer
 
-# Ensure UTF-8 output on Windows
 if sys.platform == "win32":
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -38,51 +36,58 @@ load_dotenv(PROJECT_ROOT / ".env")
 
 STUDIO_BASE_DIR_RAW = os.getenv("STUDIO_BASE_DIR", "").strip()
 STUDIO_BASE_DIR = Path(STUDIO_BASE_DIR_RAW) if STUDIO_BASE_DIR_RAW else None
+USE_EXTERNAL_STUDIO = bool(STUDIO_BASE_DIR and STUDIO_BASE_DIR.exists())
 
-if STUDIO_BASE_DIR and STUDIO_BASE_DIR.exists():
-    if str(STUDIO_BASE_DIR) not in sys.path:
-        sys.path.insert(0, str(STUDIO_BASE_DIR))
+if USE_EXTERNAL_STUDIO and str(STUDIO_BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(STUDIO_BASE_DIR))
 
 mcp = MCPServer("ai-youtube-studio")
 
 
-def _require_studio_dir() -> Path:
-    """Validate that STUDIO_BASE_DIR is configured and exists."""
-    if not STUDIO_BASE_DIR or not STUDIO_BASE_DIR.exists():
-        raise RuntimeError(
-            "STUDIO_BASE_DIR is not configured or does not exist. "
-            "Set STUDIO_BASE_DIR in your .env file."
-        )
-    return STUDIO_BASE_DIR
+def _secrets_dir() -> Path:
+    """Return the directory holding client_secrets.json and YouTube tokens."""
+    return STUDIO_BASE_DIR if USE_EXTERNAL_STUDIO and STUDIO_BASE_DIR else PROJECT_ROOT
 
 
 @mcp.tool()
-def analyze_channel_dna() -> dict[str, Any]:
+def analyze_channel_dna(channel_id: str | None = None) -> dict[str, Any]:
     """
     Analyze historical YouTube channel performance, optimal video duration,
-    top viral outliers, and self-learning content rules.
+    and top performing videos.
     """
-    _require_studio_dir()
-    from ai_viral_brain import analyze_channel_dna as _analyze
+    if USE_EXTERNAL_STUDIO:
+        from ai_viral_brain import analyze_channel_dna as _external_analyze
 
-    return _analyze()
+        return _external_analyze()
+
+    from engine.viral_brain import analyze_channel_dna as _standalone_analyze
+
+    target_channel = channel_id or os.getenv("DEFAULT_CHANNEL_ID") or None
+    return _standalone_analyze(secrets_dir=_secrets_dir(), channel_id=target_channel)
 
 
 @mcp.tool()
-def generate_viral_script(topic: str, niche: str = "automotive") -> dict[str, Any]:
+def generate_viral_script(
+    topic: str,
+    niche: str = "automotive",
+    language: str = "tr",
+) -> dict[str, Any]:
     """
     Generate a structured short-form video script for a given topic and niche,
     and score its predicted viral performance.
     """
-    _require_studio_dir()
-    from ai_viral_brain import generate_script_free_ai, predict_viral_score
+    if USE_EXTERNAL_STUDIO:
+        from ai_viral_brain import generate_script_free_ai, predict_viral_score
 
-    story = generate_script_free_ai(topic=topic, niche=niche)
-    prediction = predict_viral_score(story)
-    return {
-        "story": story,
-        "viral_prediction": prediction,
-    }
+        story = generate_script_free_ai(topic=topic, niche=niche)
+        prediction = predict_viral_score(story)
+    else:
+        from engine.viral_brain import generate_script_free_ai, predict_viral_score
+
+        story = generate_script_free_ai(topic=topic, niche=niche, language=language)
+        prediction = predict_viral_score(story)
+
+    return {"story": story, "viral_prediction": prediction}
 
 
 @mcp.tool()
@@ -143,19 +148,33 @@ def search_broll_video(
     query: str,
     download: bool = False,
     out_name: str = "broll_clip",
-    time_range: str = "*00:12-00:20",
+    time_range: str = "*00:12-00:22",
 ) -> dict[str, Any]:
     """
     Search for real-life (non-gameplay) B-roll footage URL via yt-dlp.
     Optionally downloads a trimmed 1080p MP4 clip when download=True.
     """
-    _require_studio_dir()
-    from video_broll_harvester import download_broll_clip, find_real_video_url
+    if USE_EXTERNAL_STUDIO:
+        from video_broll_harvester import download_broll_clip, find_real_video_url
+
+        url = find_real_video_url(query)
+        result: dict[str, Any] = {"query": query, "url": url}
+        if download and url:
+            clip_path = download_broll_clip(query=query, out_name=out_name, time_range=time_range)
+            result["downloaded_path"] = str(clip_path) if clip_path else None
+        return result
+
+    from engine.broll import download_broll_clip, find_real_video_url
 
     url = find_real_video_url(query)
-    result: dict[str, Any] = {"query": query, "url": url}
+    result = {"query": query, "url": url}
     if download and url:
-        clip_path = download_broll_clip(query=query, out_name=out_name, time_range=time_range)
+        clip_path = download_broll_clip(
+            query=query,
+            out_dir=OUTPUTS_DIR / "broll",
+            out_name=out_name,
+            time_range=time_range,
+        )
         result["downloaded_path"] = str(clip_path) if clip_path else None
     return result
 
@@ -164,20 +183,35 @@ def search_broll_video(
 async def produce_youtube_short(
     topic: str,
     niche: str = "automotive",
-    voice: str = "energetic",
+    voice: str = "tr-TR-AhmetNeural",
+    language: str = "tr",
     overwrite: bool = True,
 ) -> dict[str, Any]:
     """
     End-to-end YouTube Shorts generator: creates a script, scores its viral
-    potential, gathers B-roll, mixes audio/captions, and renders the final MP4.
+    potential, gathers B-roll, mixes TTS audio, and renders the final MP4.
     """
-    _require_studio_dir()
-    from ai_viral_brain import generate_script_free_ai, predict_viral_score
-    from produce_viral_shorts_2_0 import produce_single_viral_short
+    if USE_EXTERNAL_STUDIO:
+        from ai_viral_brain import generate_script_free_ai, predict_viral_score
+        from produce_viral_shorts_2_0 import produce_single_viral_short
 
-    story = generate_script_free_ai(topic=topic, niche=niche)
-    prediction = predict_viral_score(story)
-    video_path = await produce_single_viral_short(story, voice=voice, overwrite=overwrite)
+        story = generate_script_free_ai(topic=topic, niche=niche)
+        prediction = predict_viral_score(story)
+        video_path = await produce_single_viral_short(story, voice=voice, overwrite=overwrite)
+    else:
+        from engine.shorts_producer import produce_standalone_short
+        from engine.viral_brain import generate_script_free_ai, predict_viral_score
+
+        story = generate_script_free_ai(topic=topic, niche=niche, language=language)
+        prediction = predict_viral_score(story)
+        slug = "".join(c for c in topic.lower().replace(" ", "_") if c.isalnum() or c == "_")[:40]
+        video_path = await produce_standalone_short(
+            story=story,
+            outputs_dir=OUTPUTS_DIR,
+            voice_name=voice,
+            slug=slug or "short_output",
+        )
+
     return {
         "status": "ok",
         "title": story.get("title"),
@@ -198,28 +232,44 @@ def upload_youtube_video(
     pinned_comment: str | None = None,
 ) -> dict[str, Any]:
     """
-    Upload a rendered video to YouTube using the configured OAuth credentials.
+    Upload a rendered video to YouTube using local OAuth credentials.
     Defaults to privacy='private' for safety. Provide publish_at in ISO-8601 UTC
-    format (e.g. '2026-12-03T18:00:00Z') to schedule a release.
+    format (e.g. '2026-12-05T18:00:00Z') to schedule a release.
     """
-    _require_studio_dir()
-    from youtube_uploader import upload_short
-
-    target_channel = channel_id or os.getenv("DEFAULT_CHANNEL_ID") or None
     video_file = Path(video_path)
     if not video_file.exists():
         raise FileNotFoundError(f"Video file not found: {video_file}")
 
-    response = upload_short(
-        video_path=str(video_file),
-        title=title,
-        description=description,
-        tags=tags,
-        privacy=privacy,
-        publish_at=publish_at,
-        channel_id=target_channel,
-        pinned_comment=pinned_comment,
-    )
+    target_channel = channel_id or os.getenv("DEFAULT_CHANNEL_ID") or None
+
+    if USE_EXTERNAL_STUDIO:
+        from youtube_uploader import upload_short
+
+        response = upload_short(
+            video_path=str(video_file),
+            title=title,
+            description=description,
+            tags=tags,
+            privacy=privacy,
+            publish_at=publish_at,
+            channel_id=target_channel,
+            pinned_comment=pinned_comment,
+        )
+    else:
+        from engine.uploader import upload_short
+
+        response = upload_short(
+            secrets_dir=_secrets_dir(),
+            video_path=str(video_file),
+            title=title,
+            description=description,
+            tags=tags,
+            privacy=privacy,
+            publish_at=publish_at,
+            channel_id=target_channel,
+            pinned_comment=pinned_comment,
+        )
+
     return {"status": "uploaded", "response": response}
 
 
